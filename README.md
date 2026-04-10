@@ -102,13 +102,23 @@ LR: 3e-5 ──warmup 10%──→ 3e-4 (max) ──cosine decay──→ 3e-7
 
 ## Kết quả Training
 
-### So sánh các phiên bản
+### Regression Model — So sánh các phiên bản
 
 | Model | Val Loss | MSE | MAE | MAE % | Sai lệch/joint |
 |---|---|---|---|---|---|
 | v1: ResNet34 + LSTM | 0.0046 | — | 0.096 | ~4.8% | ~4.9° |
 | v2: YOLO + MobileNet (single) | 0.0314 | 0.0669 | 0.148 | ~7.4% | ~7.6° |
 | **v3: Dual-Stream + SE** | **0.0011** | **0.0021** | **0.030** | **~1.5%** | **~1.55°** |
+
+### YOLO Object Detection — So sánh các phiên bản
+
+| Model | Data | Epochs | mAP50 | Precision | Recall | Detect Rate (video) |
+|---|---|---|---|---|---|---|
+| v1: YOLOv8n pretrained fine-tune | 279 ảnh | 50 | 0.378 | — | — | ~52% |
+| **v2: YOLOv8n + more data + stronger aug** | **745 ảnh** | **100** | **0.721** | **0.715** | **0.581** | **~64%** |
+
+- Best epoch: 79/100
+- 234 frame gripper-carrying vẫn chưa được label → detect rate còn hạn chế giai đoạn gắp
 
 ### Ước tính sai lệch thực tế (arm ~25-30cm)
 
@@ -142,16 +152,14 @@ LR: 3e-5 ──warmup 10%──→ 3e-4 (max) ──cosine decay──→ 3e-7
 ## Cấu trúc Project
 
 ```
+run_model.py           # MAIN — Inference realtime (--video / --webcam / --realsense)
 model.py               # Dual-Stream CropActionPredictor (MobileNetV3-L + S + SE)
 dataset_loader.py      # YOLO crop dataset, 4-tuple (crop, context, bbox, action)
 train.py               # Training: OneCycleLR + SWA + Random Erasing
 test_model.py          # Evaluate trên validation set
 export_onnx.py         # Export 3-input ONNX (crop + context + bbox)
-deploy_live.py         # Deploy realtime webcam
-deploy_realsense.py    # Deploy Intel RealSense
-inference_video.py     # Inference trên file video
-yolo_detector.py       # YOLOv8 wrapper (detect, crop, draw)
-run_pipeline.py        # Pipeline orchestrator
+config.py              # Cấu hình toàn project
+deploy_realsense.py    # Deploy Intel RealSense D435i
 
 dataset/               # 48 episodes (JSON labels + MP4 video)
 processed_data/
@@ -164,6 +172,14 @@ checkpoints/
   latest_checkpoint.pth # Resume checkpoint
   action_ai.onnx       # ONNX model (3 inputs)
   swa_model.pth        # SWA averaged model
+yolo_finetune/
+  yolo_custom.pt       # YOLOv8 fine-tuned (v2, mAP50=0.721)
+  improve_yolo.py      # Pipeline: extract frames → auto-label → train
+  label_tool.py        # Công cụ label thủ công
+  train_yolo.py        # Train YOLO riêng lẻ
+  auto_label.py        # Auto-label bằng pretrained YOLO
+  extract_frames.py    # Trích xuất frames từ video
+  dataset.yaml         # YOLO dataset config
 ```
 
 ## Cách sử dụng
@@ -204,11 +220,24 @@ python test_model.py
 # Export ONNX (3 inputs: crop + context + bbox)
 python export_onnx.py
 
-# Deploy webcam realtime
-python deploy_live.py
+# Inference trên video (main runner)
+python run_model.py --video dataset/episode_20260406_144907.mp4 --output output.mp4
 
-# Inference trên video
-python inference_video.py --video path/to/video.mp4
+# Deploy webcam realtime
+python run_model.py --webcam
+
+# Deploy Intel RealSense
+python deploy_realsense.py
+```
+
+### 5. Fine-tune YOLO (cải thiện detection)
+
+```powershell
+# Pipeline đầy đủ: trích frame → auto-label → train
+python yolo_finetune/improve_yolo.py --epochs 100 --batch 16
+
+# Label thủ công các frame chưa được label
+python yolo_finetune/label_tool.py --resume
 ```
 
 ## Yêu cầu hệ thống
@@ -298,10 +327,10 @@ File output: `checkpoints/action_ai.onnx` (~20MB)
 
 ```powershell
 # Test trên video dataset (xem predict có hợp lý không)
-python inference_video.py --video dataset/episode_20260407_161127.mp4
+python run_model.py --video dataset/episode_20260407_161127.mp4 --output output.mp4 --no-display
 
 # Test webcam realtime (quan sát output)
-python deploy_live.py
+python run_model.py --webcam
 ```
 
 Kiểm tra trên màn hình:
@@ -313,7 +342,7 @@ Kiểm tra trên màn hình:
 
 #### Cách 1: USB Serial (đơn giản nhất)
 
-**Phía Python (PC/Pi5)** — thêm vào `deploy_live.py`:
+**Phía Python (PC/Pi5)** — thêm vào `run_model.py`:
 
 ```python
 import serial
@@ -429,13 +458,13 @@ pip install opencv-python onnxruntime ultralytics numpy pyserial
 
 # Copy files cần thiết từ PC sang Pi5
 scp checkpoints/action_ai.onnx pi@<pi5_ip>:/home/pi/cam_ai/checkpoints/
-scp deploy_live.py yolo_detector.py pi@<pi5_ip>:/home/pi/cam_ai/
+scp run_model.py model.py config.py pi@<pi5_ip>:/home/pi/cam_ai/
 scp processed_data/norm_params.json pi@<pi5_ip>:/home/pi/cam_ai/processed_data/
-scp yolov8n.pt pi@<pi5_ip>:/home/pi/cam_ai/
+scp yolo_finetune/yolo_custom.pt pi@<pi5_ip>:/home/pi/cam_ai/yolo_finetune/
 
 # Chạy trên Pi5
 cd /home/pi/cam_ai
-python deploy_live.py
+python run_model.py --webcam
 ```
 
 **Lưu ý Pi5:**
@@ -491,8 +520,8 @@ Tần suất:     ~10-30 Hz (tùy FPS camera)
 ### Checklist trước khi chạy Robot thật
 
 - [ ] `python export_onnx.py` thành công
-- [ ] Test trên video — output hợp lý, joints phản hồi đúng hướng
-- [ ] Test webcam — YOLO detect đúng vật, joints thay đổi khi vật di chuyển
+- [ ] Test trên video — `python run_model.py --video ... --no-display` output hợp lý
+- [ ] Test webcam — `python run_model.py --webcam` YOLO detect đúng, joints phản hồi đúng hướng
 - [ ] Serial/WiFi — ESP32 nhận data OK (kiểm tra bằng Serial Monitor)
 - [ ] Servo calibrated — map đúng range cho từng khớp
 - [ ] Safety limits ON — servo không vượt quá range cho phép

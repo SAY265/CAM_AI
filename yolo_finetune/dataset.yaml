@@ -1,0 +1,6 @@
+path: C:/Hoc tap/CAM_AI/yolo_finetune
+train: train/images
+val: val/images
+
+nc: 1
+names: ['target_object']

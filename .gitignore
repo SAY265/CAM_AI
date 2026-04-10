@@ -51,3 +51,9 @@ desktop.ini
 *.onnx
 *.pth
 *.pt
+
+# YOLO training data (ảnh + split folders)
+yolo_finetune/images/
+yolo_finetune/labels/
+yolo_finetune/train/
+yolo_finetune/val/

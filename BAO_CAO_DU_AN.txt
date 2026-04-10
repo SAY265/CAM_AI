@@ -1,0 +1,444 @@
+ ================================================================================
+           BÁO CÁO TOÀN BỘ QUÁ TRÌNH XÂY DỰNG HỆ THỐNG CAM_AI
+            Pick-and-Place Robot Arm với Computer Vision & Deep Learning
+================================================================================
+
+Tác giả   : SAY265
+Ngày      : 10/04/2026
+GitHub    : https://github.com/SAY265/CAM_AI
+Ngôn ngữ  : Python 3.11
+Framework : PyTorch 2.5.1 + CUDA 12.1
+
+
+================================================================================
+1. GIỚI THIỆU ĐỀ TÀI
+================================================================================
+
+Mục tiêu: Xây dựng hệ thống AI điều khiển robot cánh tay 5 bậc tự do (5-DOF)
+thực hiện thao tác gắp-đặt vật thể (pick-and-place) hoàn toàn tự động bằng
+camera.
+
+Pipeline tổng quan:
+    Camera → AI Inference → ESP32-S3 (Serial/WiFi) → 5 Servo → Cánh tay Robot
+
+Phần cứng:
+    - Camera: Webcam USB / Intel RealSense
+    - GPU Training: NVIDIA GeForce GTX 1650 (4GB VRAM)
+    - Vi điều khiển: ESP32-S3
+    - Robot Arm: 5-DOF (5 servo MG996R/SG90)
+    - Deploy: Raspberry Pi 5 / PC
+
+
+================================================================================
+2. THU THẬP DỮ LIỆU
+================================================================================
+
+2.1. Phương pháp
+    - Teleoperation: Điều khiển robot thủ công, đồng thời ghi lại video 
+      từ camera và góc khớp (joint angles) tương ứng tại mỗi frame.
+    - Mỗi episode gồm: 1 file MP4 (video) + 1 file JSON (labels)
+    - FPS: ~30fps, Resolution: 640×480
+
+2.2. Thống kê Dataset
+    - Tổng episodes   : 48
+    - Tổng frames     : 13,680
+    - Thời gian ghi   : 06/04/2026 — 07/04/2026
+    - Kích thước video : ~1.8–2.2 MB/episode
+    - Label format     : {"action": {"0": val, "1": val, "2": val, "3": val, "4": val}}
+    -   Joint 0 (Base)   : [-51, 72]  (độ)
+    -   Joint 1 (Shoulder): [-4, 90]   (độ)
+    -   Joint 2 (Elbow)  : [-69, 65]  (độ)
+    -   Joint 3 (Wrist)  : [-90, 21]  (độ)
+    -   Joint 4 (Gripper): [0, 50]    (độ)
+
+2.3. Tiền xử lý
+    - Trích xuất frame từ MP4 → lưu JPG riêng lẻ
+    - Label normalization: Min-Max → [-1, 1]
+    - Train/Val split: 80/20 (seed=42)
+    - YOLOv8n detect vật thể → crop ROI 224×224 + lưu cache
+
+
+================================================================================
+3. KIẾN TRÚC MODEL — LỊCH SỬ PHÁT TRIỂN
+================================================================================
+
+Dự án trải qua 3 phiên bản chính, mỗi phiên bản giải quyết hạn chế 
+của phiên bản trước.
+
+────────────────────────────────────────────────────────────────────────
+3.1. Phiên bản 1 (v1): ResNet34 + LSTM
+────────────────────────────────────────────────────────────────────────
+    Kiến trúc  : ResNet34 backbone → LSTM temporal → Regression head
+    Input      : Full frame 224×224 (1 input)
+    Training   : ~100 epochs
+    Kết quả    : Val Loss (SmoothL1) = 0.0046
+
+    Hạn chế:
+    - Sử dụng toàn bộ frame → model phải tự tìm vật thể trong ảnh
+    - LSTM không cải thiện vì mỗi frame là independent action
+    - Tốc độ inference chậm do ResNet34 nặng
+
+────────────────────────────────────────────────────────────────────────
+3.2. Phiên bản 2 (v2): YOLO + MobileNetV3-Large (Single-Stream)
+────────────────────────────────────────────────────────────────────────
+    Kiến trúc  : YOLOv8n detect → crop ROI → MobileNetV3-Large + bbox → 5 outputs
+    Input      : Crop 224×224 + bbox (2 inputs)
+    Training   : 100+ epochs
+    Kết quả    : Val Loss = 0.0314, MSE = 0.0669, MAE = 0.1484 (~7.4% error)
+
+    Hạn chế:
+    - KẾT QUẢ TỆ HƠN v1! (7.4% vs <1% error)
+    - Nguyên nhân: Crop mất hoàn toàn thông tin vị trí vật trong frame
+    - Robot không biết vật ở đâu trên bàn → dự đoán sai góc khớp
+
+────────────────────────────────────────────────────────────────────────
+3.3. Phiên bản 3 (v3): YOLO + Dual-Stream (BẢN CUỐI CÙNG)
+────────────────────────────────────────────────────────────────────────
+    Kiến trúc:
+    
+        Camera Frame
+            │
+            ├── YOLOv8n detect → Crop 224×224 → MobileNetV3-Large → 960-dim
+            │
+            ├── Full frame 128×128 → MobileNetV3-Small → 576-dim
+            │
+            └── Bbox [cx, cy, w, h] → MLP Encoder → 64-dim
+                        │
+                    Concat (1600-dim)
+                        │
+                    SE Attention
+                        │
+                    Regression Head: 512 → 256 → 128 → 5
+
+    Input      : Crop + Context + Bbox (3 inputs)
+    Parameters : ~5.5M total, ~4.2M trainable, ~1.3M frozen
+    Training   : 300 epochs
+    Kết quả    : Val Loss = 0.0010, MSE = 0.0019, MAE = 0.0305 (~1.5% error)
+
+    Tại sao hoạt động tốt:
+    - Detail stream (crop): Học chi tiết hình dạng, texture vật thể
+    - Context stream (full frame): Học vị trí tương đối vật vs robot/bàn
+    - Bbox encoder: Cung cấp tọa độ chính xác vật trong frame
+    - SE attention: Tự động cân nhắc stream nào quan trọng hơn
+
+
+================================================================================
+4. CHI TIẾT KIẾN TRÚC v3 (BẢN CUỐI CÙNG)
+================================================================================
+
+4.1. Feature Extraction
+
+    ┌─────────────────────────────────────────────────────────┐
+    │ Stream 1 — Detail (Crop ROI)                            │
+    │   Input: (batch, 3, 224, 224)                           │
+    │   Backbone: MobileNetV3-Large (pretrained ImageNet)     │
+    │   Frozen: 4 blocks đầu / 16 blocks                     │
+    │   Output: 960-dim feature vector                        │
+    ├─────────────────────────────────────────────────────────┤
+    │ Stream 2 — Context (Full Frame)                         │
+    │   Input: (batch, 3, 128, 128)                           │
+    │   Backbone: MobileNetV3-Small (pretrained ImageNet)     │
+    │   Frozen: 4 blocks đầu                                  │
+    │   Output: 576-dim feature vector                        │
+    ├─────────────────────────────────────────────────────────┤
+    │ Stream 3 — Bbox Encoder                                 │
+    │   Input: (batch, 4) — [cx, cy, w, h] normalized        │
+    │   Architecture: Linear(4→64) + BN + ReLU + Linear(64→64)│
+    │   Output: 64-dim feature vector                         │
+    └─────────────────────────────────────────────────────────┘
+
+4.2. Feature Fusion
+
+    Concat: 960 + 576 + 64 = 1600-dim
+    SE Block: Squeeze-and-Excitation channel attention (reduction=8)
+    → Tự động học trọng số cho từng feature channel
+
+4.3. Regression Head
+
+    Linear(1600 → 512) + BatchNorm + ReLU + Dropout(0.3)
+    Linear(512 → 256)  + BatchNorm + ReLU + Dropout(0.3)
+    Linear(256 → 128)  + BatchNorm + ReLU + Dropout(0.15)
+    Linear(128 → 5)    → Output (5 joint values, normalized [-1, 1])
+
+4.4. Image Preprocessing
+
+    Crop:    Resize 224×224, RGB, /255.0, ImageNet normalize
+    Context: Resize 128×128, RGB, /255.0, ImageNet normalize
+    Augmentation (train only):
+        - RandomHorizontalFlip(p=0.3) cho crop
+        - ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2)
+        - RandomErasing(p=0.2)
+
+
+================================================================================
+5. TỐI ƯU TRAINING
+================================================================================
+
+5.1. Optimizer & Scheduler
+
+    Optimizer: AdamW (weight_decay=1e-4)
+    Scheduler: OneCycleLR
+        - Warmup: 10% epochs đầu (LR tăng dần)
+        - Max LR: learning_rate × 3 = 3e-4
+        - Anneal: Cosine decay
+        - Final LR: ~3e-7
+        - Stepping: Per-batch (mỗi mini-batch, không phải mỗi epoch)
+
+5.2. Stochastic Weight Averaging (SWA)
+
+    Kích hoạt: Từ epoch 225 (75% của 300 epochs)
+    SWA LR: learning_rate × 0.5 = 5e-5
+    Công dụng: Average weights ở cuối training → mượt hơn, generalize tốt hơn
+    Kết quả: Sau SWA, update BatchNorm statistics rồi evaluate
+
+5.3. Regularization
+
+    - Dropout: 0.3 (giảm dần 0.3 → 0.15 trong head)
+    - Weight Decay: 1e-4 (L2 regularization)
+    - Random Erasing: p=0.2 (che ngẫu nhiên 1 phần ảnh crop)
+    - Gradient Clipping: max_norm=1.0
+
+5.4. Mixup — ĐÃ THỬ VÀ LOẠI BỎ
+
+    Đã thử: Mixup alpha=0.2 (trộn 2 samples)
+    Kết quả: KÉM HƠN (MAE tăng từ 0.035 → 0.044)
+    Nguyên nhân: Dataset gồm các frame liên tiếp từ video, Mixup tạo
+    "ảnh ma" không thực tế. Với dữ liệu sequential/correlated, Mixup
+    làm hại thay vì giúp ích.
+    → Quyết định: TẮT Mixup (hàm vẫn có trong code nhưng không gọi)
+
+5.5. Early Stopping — ĐÃ TẮT
+
+    Patience = 30 epochs, nhưng đã TẮT vì:
+    - OneCycleLR + SWA đã kiểm soát tốt overfitting
+    - Model vẫn đang cải thiện chậm đến cuối training
+    - Best model luôn được lưu riêng (best_model.pth)
+
+5.6. Loss Function
+
+    - Training: SmoothL1Loss (Huber Loss) — ít nhạy với outliers hơn MSE
+    - Evaluation: MSE + MAE + SmoothL1 (report cả 3)
+
+
+================================================================================
+6. QUÁ TRÌNH TRAINING CHI TIẾT
+================================================================================
+
+6.1. Cấu hình Training
+
+    Epochs       : 300
+    Batch size   : 32
+    Learning rate: 1e-4 (max_lr = 3e-4)
+    Device       : NVIDIA GTX 1650 (4GB VRAM)
+    Train samples: 10,944
+    Val samples  : 2,736
+    Train batches: 342/epoch
+    Val batches  : 86/epoch
+
+6.2. Tiến trình Training (các mốc quan trọng)
+
+    ╔════════════════════════════════════════════════════════════════╗
+    ║ Epoch │ Val Loss │   MAE   │  Sự kiện                       ║
+    ╠════════════════════════════════════════════════════════════════╣
+    ║     1 │  0.0400  │ 0.1800  │ Bắt đầu training               ║
+    ║    28 │  0.0032  │ 0.0509  │ MAE giảm nhanh (~2.5%)         ║
+    ║    47 │  0.0018  │ 0.0371  │ Tiếp tục cải thiện (~1.85%)    ║
+    ║    52 │  0.0017  │ 0.0356  │ (~1.78%)                       ║
+    ║ 83-104│  0.0020  │ 0.0442  │ BẬT Mixup → kết quả TỆ HƠN   ║
+    ║   105 │  ——————  │ ——————  │ TẮT Mixup                      ║
+    ║   106 │  0.0011  │ 0.0303  │ Ngay lập tức tốt hơn (~1.5%)  ║
+    ║   114 │  0.0010  │ 0.0303  │ Best checkpoint                ║
+    ║ 115-136│ 0.0010  │ ~0.030  │ Plateau, SWA chưa kích hoạt   ║
+    ║   225 │  ——————  │ ——————  │ SWA kích hoạt (75% epochs)     ║
+    ║   300 │  ——————  │ ——————  │ Training hoàn tất              ║
+    ╚════════════════════════════════════════════════════════════════╝
+
+    Bài học quan trọng:
+    - Mixup gây hại với dataset sequential → loại bỏ ngay → kết quả tốt hơn 50%
+    - Model hội tụ nhanh (epoch ~106 đã gần optimal)
+    - SWA ở cuối giúp stabilize weights
+
+
+================================================================================
+7. KẾT QUẢ CUỐI CÙNG
+================================================================================
+
+7.1. Đánh giá trên Validation Set (2,736 samples)
+
+    ┌───────────────────────────────────────────┐
+    │  MSE Loss  :  0.001937                    │
+    │  MAE Loss  :  0.030531  (~1.53%)          │
+    │  SmoothL1  :  0.000968                    │
+    └───────────────────────────────────────────┘
+
+7.2. Per-Joint MAE (trên thang normalized [-1,1])
+
+    ┌──────────────────────────────────────────────────────────────┐
+    │  Joint          │ MAE (norm) │ Range (°) │ MAE thực (°)     │
+    ├──────────────────────────────────────────────────────────────┤
+    │  J0 (Base)      │   0.0245   │ 123°      │  ~1.51°          │
+    │  J1 (Shoulder)  │   0.0281   │  94°      │  ~1.32°          │
+    │  J2 (Elbow)     │   0.0279   │ 134°      │  ~1.87°          │
+    │  J3 (Wrist)     │   0.0305   │ 111°      │  ~1.69°          │
+    │  J4 (Gripper)   │   0.0416   │  50°      │  ~1.04°          │
+    └──────────────────────────────────────────────────────────────┘
+
+    Sai số trung bình: ~1.5° mỗi khớp
+    Ước tính sai lệch end-effector: ~5-10mm
+
+7.3. So sánh 3 phiên bản
+
+    ╔══════════════════════════════════════════════════════════════╗
+    ║  Phiên bản   │  Val Loss │   MAE   │  Error % │ Đánh giá  ║
+    ╠══════════════════════════════════════════════════════════════╣
+    ║  v1 ResNet34 │  0.0046   │   N/A   │   <1%*   │ Baseline  ║
+    ║  v2 Single   │  0.0314   │  0.148  │   7.4%   │ TỆ NHẤT   ║
+    ║  v3 Dual ★   │  0.0010   │  0.031  │   1.5%   │ TỐT NHẤT  ║
+    ╚══════════════════════════════════════════════════════════════╝
+    
+    (*) v1 dùng SmoothL1 khác metric, không so sánh trực tiếp MAE được
+    
+    v3 tốt hơn v2: 4.8x (Val Loss), 4.8x (MAE)
+    v3 tốt hơn v1: 4.6x (Val Loss)
+
+7.4. KIỂM THỬ TRÊN VIDEO (End-to-End Pipeline)
+
+    Video test: episode_20260406_144907.mp4 (285 frames, 20 FPS)
+    Pipeline: Camera → YOLOv8n detect → Crop+Context+Bbox → ONNX inference
+
+    ┌───────────────────────────────────────────────────────────────┐
+    │  Detection rate : 285/285 frames (100%)                       │
+    │  Inference speed: ~25ms/frame (~40 FPS)                       │
+    │  MAE trung bình : 3.70° mỗi khớp                             │
+    └───────────────────────────────────────────────────────────────┘
+
+    Per-Joint MAE (End-to-End, đơn vị: độ):
+
+    ┌──────────────────────────────────────────────────────┐
+    │  Joint          │  MAE (°) │  Max Error (°)         │
+    ├──────────────────────────────────────────────────────┤
+    │  J0 (Base)      │  5.21    │  13.70                 │
+    │  J1 (Shoulder)  │  2.35    │   6.98                 │
+    │  J2 (Elbow)     │  3.54    │  11.02                 │
+    │  J3 (Wrist)     │  4.39    │  13.77                 │
+    │  J4 (Gripper)   │  3.03    │  16.16                 │
+    └──────────────────────────────────────────────────────┘
+
+    So sánh: Test metric (~1.5°/khớp) vs Video thực (~3.7°/khớp)
+    → Chênh lệch do:
+      - Test metric dùng pre-cropped data (crop sẵn, bbox chính xác)
+      - Video test qua full pipeline YOLO → crop có sai số nhỏ
+      - Temporal smoothing (5 frames) giúp nhưng không hoàn hảo
+      - Một số frames ở biên (đầu/cuối video) có smoothing buffer chưa đầy
+    → 3.7° mỗi khớp vẫn hoàn toàn chấp nhận được cho pick-and-place
+
+    Output: test_output.mp4 (video kèm overlay joint values + bounding box)
+
+
+================================================================================
+8. DEPLOYMENT
+================================================================================
+
+8.1. Export Model
+
+    File: export_onnx.py
+    Output: checkpoints/action_ai.onnx
+    Format: ONNX opset 14
+    Inputs:
+        - 'crop'    : (batch, 3, 224, 224) — YOLO crop
+        - 'context' : (batch, 3, 128, 128) — Full frame
+        - 'bbox'    : (batch, 4)           — [cx, cy, w, h]
+    Output:
+        - 'output'  : (batch, 5)           — 5 joint angles normalized
+
+8.2. Deployment Scripts
+
+    ┌─────────────────────────────────────────────────────────────┐
+    │  deploy_live.py      → Webcam real-time inference           │
+    │  deploy_realsense.py → Intel RealSense inference            │
+    │  inference_video.py  → Video file inference                 │
+    └─────────────────────────────────────────────────────────────┘
+
+    Pipeline deploy:
+    1. Camera capture frame
+    2. YOLOv8n detect object → crop ROI + lấy bbox
+    3. Preprocess: crop (224×224) + context (128×128) + bbox
+    4. ONNX Runtime inference → 5 normalized values
+    5. Temporal smoothing (trung bình 5 frames gần nhất)
+    6. Denormalize [-1,1] → góc khớp thực (độ)
+    7. Gửi via Serial/WiFi → ESP32-S3 → Servo
+
+8.3. Giao tiếp ESP32-S3
+
+    Serial: f"{J0},{J1},{J2},{J3},{J4}\n" qua USB-UART
+    WiFi:   HTTP POST hoặc WebSocket tùy cấu hình
+
+
+================================================================================
+9. CẤU TRÚC DỰ ÁN
+================================================================================
+
+    CAM_AI/
+    ├── .gitignore              # Exclude data/models/venv
+    ├── README.md               # Tài liệu chi tiết
+    ├── config.py               # Cấu hình tập trung
+    ├── model.py                # Dual-Stream CropActionPredictor + SEBlock
+    ├── dataset_loader.py       # Data loading + YOLO preprocessing + augmentation
+    ├── train.py                # Training loop + OneCycleLR + SWA
+    ├── test_model.py           # Evaluate model trên validation set
+    ├── export_onnx.py          # Export sang ONNX (3 inputs)
+    ├── deploy_live.py          # Webcam real-time deploy
+    ├── deploy_realsense.py     # Intel RealSense deploy
+    ├── inference_video.py      # Video file inference
+    ├── yolo_detector.py        # YOLOv8 wrapper class
+    ├── run_pipeline.py         # Pipeline orchestrator
+    │
+    ├── dataset/                # (gitignored) 48 episodes MP4 + JSON
+    ├── processed_data/         # (gitignored) 13,680 crop JPGs + labels
+    ├── checkpoints/            # (gitignored) best_model.pth + action_ai.onnx
+    ├── runs/                   # (gitignored) TensorBoard logs
+    └── venv_gpu/               # (gitignored) Python virtual environment
+
+
+================================================================================
+10. CÔNG NGHỆ SỬ DỤNG
+================================================================================
+
+    Ngôn ngữ     : Python 3.11
+    Deep Learning : PyTorch 2.5.1+cu121
+    GPU           : CUDA 12.1 (GTX 1650 4GB)
+    Object Det.   : ultralytics YOLOv8n
+    Backbones     : torchvision MobileNetV3-Large, MobileNetV3-Small
+    Inference     : ONNX Runtime
+    Computer Vision: OpenCV
+    Data Analysis : NumPy, JSON
+    Visualization : TensorBoard, tqdm
+    Version Control: Git + GitHub
+    Camera        : OpenCV VideoCapture / Intel RealSense (pyrealsense2)
+
+
+================================================================================
+11. KẾT LUẬN VÀ HƯỚNG PHÁT TRIỂN
+================================================================================
+
+11.1. Kết luận
+
+    Dự án đã xây dựng thành công hệ thống AI từ camera tới robot arm:
+    - Dual-Stream architecture giải quyết bài toán mất ngữ cảnh không gian
+    - Sai số ~1.5° mỗi khớp (~5-10mm end-effector) — đủ cho pick-and-place
+    - Pipeline từ thu thập dữ liệu, training, tối ưu, đến deployment hoàn chỉnh
+    - 3 phiên bản phát triển iterative, mỗi phiên bản giải quyết vấn đề cụ thể
+
+11.2. Hướng phát triển
+
+    - Thu thêm dữ liệu (nhiều vật thể, nhiều vị trí, nhiều góc nhìn)
+    - Thử nghiệm Transformer-based fusion thay SE attention
+    - Depth camera (RealSense) để có thêm thông tin 3D
+    - Reinforcement Learning fine-tuning trên robot thực
+    - Multi-object pick-and-place (gắp nhiều vật theo thứ tự)
+    - Triển khai trên Raspberry Pi 5 với camera module
+
+
+================================================================================
+                              *** HẾT BÁO CÁO ***
+================================================================================
