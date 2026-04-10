@@ -1,0 +1,53 @@
+# ============ PYTHON ============
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+*.egg
+
+# ============ VIRTUAL ENVIRONMENTS ============
+venv*/
+.venv/
+env/
+
+# ============ DATA & MODELS (LARGE FILES) ============
+# Processed data (13,000+ crop images + labels)
+processed_data/
+
+# Training checkpoints & ONNX models
+checkpoints/
+
+# Raw dataset (episode JSON + MP4 videos)
+dataset/
+
+# YOLO pretrained weights
+yolov8n.pt
+
+# TensorBoard logs
+runs/
+
+# ============ TRAINING LOGS ============
+*.log
+training_output.log
+train_test_output.log
+
+# ============ IDE & EDITOR ============
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.sixth/
+
+# ============ OS FILES ============
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ============ MISC ============
+*.onnx
+*.pth
+*.pt
